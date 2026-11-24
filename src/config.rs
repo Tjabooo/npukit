@@ -77,6 +77,9 @@ pub struct Llamacpp {
     pub whisper_args: Vec<Arg>,
     pub embed_model: String,
     pub embed_args: Vec<Arg>,
+    /// background screen-OCR lane (its own server next to the chat model); "" = off
+    pub ocr_model: String,
+    pub ocr_args: Vec<Arg>,
     pub download_timeout: f64,
     pub aliases: IndexMap<String, String>,
     pub models: IndexMap<String, ModelEntry>,

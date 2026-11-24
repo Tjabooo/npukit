@@ -275,12 +275,14 @@ start_timeout = 20
 server = "{f}"
 whisper = "{f}"
 whisper_model = "{d}/whisper.bin"
+ocr_model = "ocrm"
 vram_reserve = 0     # headroom rules read the host's GPU/RAM: unit-tested in gateway.rs instead
 ram_reserve_gb = 0
 [llamacpp.models]
 "qwen3.5:9b" = {{ path = "{d}/q9.gguf", mmproj = "{d}/mm.gguf" }}
 small = {{ path = "{d}/small.gguf" }}
 gone = {{ path = "{d}/missing.gguf" }}
+ocrm = {{ path = "{d}/small.gguf", idle_unload = 6 }}
 [power]
 ac_online = "{d}/ac_online"
 ac_idle_unload = 3
@@ -348,4 +350,23 @@ signal = 0
     assert_eq!(st["runs_on"], "GPU");
     assert!(gw.wait_state("off", 8));
     assert_eq!(gw.status()["procs"], json!([]));
+
+    // 6: the OCR lane runs next to the chat model, never swaps it, and unloads on its own timer
+    gw.reply("fast");
+    let chat = gw.pids()["chat"];
+    assert!(gw.reply("ocr").contains("alias=ocrm"));
+    assert_eq!(gw.components(), ["chat", "ocr"]);
+    assert_eq!(gw.pids()["chat"], chat);
+    let bar = gw.bar_settled();
+    assert!(bar["text"].as_str().unwrap().contains("OCR"), "{bar}");
+    // a busy OCR lane (every second) must not keep the idle chat model loaded (3 s) ...
+    let t = std::time::Instant::now();
+    while gw.components().contains(&"chat".to_string()) {
+        assert!(t.elapsed() < Duration::from_secs(10), "chat model never unloaded");
+        gw.reply("ocr");
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    assert_eq!(gw.components(), ["ocr"]);
+    // ... and the lane leaves after its own idle_unload (6 s)
+    assert!(gw.wait_state("off", 12));
 }

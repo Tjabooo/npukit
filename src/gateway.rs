@@ -44,6 +44,8 @@ pub enum Comp {
     Chat,
     Asr,
     Embed,
+    /// background OCR lane: a small OCR model next to the chat model ([llamacpp] ocr_model)
+    Ocr,
 }
 
 impl Comp {
@@ -52,6 +54,7 @@ impl Comp {
             Comp::Chat => "chat",
             Comp::Asr => "asr",
             Comp::Embed => "embed",
+            Comp::Ocr => "ocr",
         }
     }
     pub fn parse(s: &str) -> Option<Comp> {
@@ -59,6 +62,7 @@ impl Comp {
             "chat" => Some(Comp::Chat),
             "asr" => Some(Comp::Asr),
             "embed" => Some(Comp::Embed),
+            "ocr" => Some(Comp::Ocr),
             _ => None,
         }
     }
@@ -75,6 +79,7 @@ impl Comp {
             Comp::Chat => 0,
             Comp::Asr => 1,
             Comp::Embed => 2,
+            Comp::Ocr => 3,
         }
     }
 }
@@ -357,11 +362,18 @@ impl Engine {
 
     /// Fail before anything unloads: unknown model, missing file, no room. (May ask Hugging Face for a size.)
     pub fn check(&self, need: Comp, model: Option<&str>, old_chat: Option<u32>) -> Result<(), String> {
+        let lc = &self.cfg.llamacpp;
+        if need == Comp::Ocr && (self.backend == Backend::Flm || lc.ocr_model.is_empty()) {
+            return Err("the OCR lane needs backend = \"llamacpp\" and [llamacpp] ocr_model".into());
+        }
         if self.backend == Backend::Flm {
             return Ok(()); // flm reports unknown tags itself
         }
-        let lc = &self.cfg.llamacpp;
         match need {
+            Comp::Ocr => {
+                let spec = self.spec(&lc.ocr_model)?;
+                self.fits(&lc.ocr_model, &spec, None)
+            }
             Comp::Chat => {
                 let tag = model.unwrap_or("");
                 let spec = self.spec(tag)?;
@@ -508,9 +520,17 @@ impl Engine {
                 procs.push(p);
                 continue;
             }
-            let tag = if comp == Comp::Chat { chat_model.unwrap_or("").to_string() } else { lc.embed_model.clone() };
+            let tag = match comp {
+                Comp::Chat => chat_model.unwrap_or("").to_string(),
+                Comp::Ocr => lc.ocr_model.clone(),
+                _ => lc.embed_model.clone(),
+            };
             let spec = self.spec(&tag)?;
-            let extra = if comp == Comp::Chat { &lc.args } else { &lc.embed_args };
+            let extra = match comp {
+                Comp::Chat => &lc.args,
+                Comp::Ocr => &lc.ocr_args,
+                _ => &lc.embed_args,
+            };
             let mut argv = vec![crate::config::expand_str(&lc.server)];
             argv.extend(Self::model_args(&spec));
             argv.extend(["--host".into(), "127.0.0.1".into(), "--port".into(), port.to_string(), "--alias".into(), tag.clone()]);
@@ -596,6 +616,8 @@ pub struct State {
     pub state: &'static str, // off | loading | ready | error
     pub activity: Option<String>,
     pub inflight: u32,
+    /// of those, background OCR-lane requests (not shown as busy)
+    pub bg_inflight: u32,
     conns: u32,
     last_used: HashMap<Comp, Instant>,
     unload_task: Option<AbortHandle>,
@@ -631,7 +653,7 @@ impl Gateway {
             cfg,
             engine,
             st: Mutex::new(State {
-                child: None, state: "off", activity: None, inflight: 0, conns: 0, last_used: HashMap::new(),
+                child: None, state: "off", activity: None, inflight: 0, bg_inflight: 0, conns: 0, last_used: HashMap::new(),
                 unload_task: None, exit_task: None, socket_activated: false, last_tps: None,
                 last_error: String::new(), loaded_at: 0.0, models_cache: None, bar_last: String::new(),
             }),
@@ -810,6 +832,7 @@ impl Gateway {
             let timeout = self.idle_timeout(c);
             let now = Instant::now();
             let mut keep: Vec<Comp> = c.map(|c| c.components()).unwrap_or_default().into_iter().filter(|&x| {
+                let timeout = c.map(|c| self.comp_timeout(c, x)).unwrap_or(timeout);
                 x != need && st.last_used.get(&x).is_some_and(|t| now.duration_since(*t).as_secs_f64() < timeout)
                     && c.and_then(|c| c.proc_for(x)).is_some_and(|p| p.alive())
             }).collect();
@@ -842,6 +865,9 @@ impl Gateway {
         let mut st = self.st.lock().unwrap();
         st.last_used.insert(need, Instant::now());
         st.inflight += 1;
+        if need == Comp::Ocr {
+            st.bg_inflight += 1;
+        }
         if let Some(h) = st.unload_task.take() {
             h.abort();
         }
@@ -853,6 +879,9 @@ impl Gateway {
     pub fn release(self: &Arc<Self>, need: Option<Comp>) {
         let mut st = self.st.lock().unwrap();
         st.inflight = st.inflight.saturating_sub(1);
+        if need == Some(Comp::Ocr) {
+            st.bg_inflight = st.bg_inflight.saturating_sub(1);
+        }
         if let Some(n) = need {
             st.last_used.insert(n, Instant::now());
         }
@@ -871,28 +900,82 @@ impl Gateway {
         if st.inflight > 0 {
             return;
         }
-        let timeout = self.idle_timeout(Some(c));
         let now = Instant::now();
-        let delay = match c.components().iter().filter_map(|x| st.last_used.get(x)).max() {
-            Some(last) => (timeout - now.duration_since(*last).as_secs_f64()).max(1.0),
-            None => 1.0,
+        let delay = if self.engine.incremental() {
+            // llama.cpp: every server has its own idle timer (a busy OCR lane must not keep the chat model in VRAM)
+            c.components().iter().map(|&x| self.idle_left(st, c, x, now)).fold(f64::MAX, f64::min).max(0.1)
+        } else {
+            let timeout = self.idle_timeout(Some(c));
+            match c.components().iter().filter_map(|x| st.last_used.get(x)).max() {
+                Some(last) => (timeout - now.duration_since(*last).as_secs_f64()).max(1.0),
+                None => 1.0,
+            }
         };
         let me = self.clone();
         st.unload_task = Some(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs_f64(delay)).await;
             let _g = me.load_lock.lock().await;
-            let go = {
+            let expired: Vec<Comp> = {
                 let mut st = me.st.lock().unwrap();
                 // the stored handle is this task (a newer arm_unload would have aborted it): drop it, or
                 // stop() would abort the task it runs in halfway through
                 st.unload_task = None;
-                st.child.is_some() && st.inflight == 0
+                let now = Instant::now();
+                match st.child.as_ref() {
+                    _ if st.inflight > 0 => vec![], // release() re-arms
+                    Some(c) if me.engine.incremental() =>
+                        c.components().into_iter().filter(|&x| me.idle_left(&st, c, x, now) <= 0.5).collect(),
+                    Some(c) => c.components(),
+                    None => vec![],
+                }
             };
-            if go {
+            if expired.is_empty() {
+                let mut st = me.st.lock().unwrap();
+                if st.inflight == 0 {
+                    me.arm_unload(&mut st);
+                }
+                return;
+            }
+            let all = me.st.lock().unwrap().child.as_ref().is_some_and(|c| c.components().iter().all(|x| expired.contains(x)));
+            if all {
                 log("idle: unloading");
                 me.stop().await;
+                return;
             }
+            let gone: Vec<Arc<Proc>> = {
+                let mut st = me.st.lock().unwrap();
+                let Some(c) = st.child.as_mut() else { return };
+                let (gone, left): (Vec<_>, Vec<_>) = c.procs.drain(..).partition(|p| p.components.iter().all(|x| expired.contains(x)));
+                c.procs = left;
+                gone
+            };
+            log(format!("idle: unloading {}", gone.iter().flat_map(|p| p.components.iter().map(|x| x.name())).collect::<Vec<_>>().join(", ")));
+            for p in &gone {
+                kill(p).await;
+            }
+            let mut st = me.st.lock().unwrap();
+            me.publish(&mut st, false);
+            me.arm_unload(&mut st);
         }).abort_handle());
+    }
+
+    /// Seconds until component `x` has been idle for its own timeout (negative: overdue).
+    fn idle_left(&self, st: &State, c: &ChildSet, x: Comp, now: Instant) -> f64 {
+        let timeout = self.comp_timeout(c, x);
+        match st.last_used.get(&x) {
+            Some(last) => timeout - now.duration_since(*last).as_secs_f64(),
+            None => 0.0,
+        }
+    }
+
+    /// Idle timeout of one component: the OCR lane follows its own model's idle_unload, the rest the chat model's.
+    pub fn comp_timeout(&self, c: &ChildSet, x: Comp) -> f64 {
+        if x == Comp::Ocr {
+            let ocr = self.cfg.model_entry(&self.cfg.llamacpp.ocr_model).and_then(|s| s.idle_unload).filter(|t| *t > 0.0);
+            let p = &self.cfg.power;
+            return ocr.unwrap_or(if self.on_ac() { p.ac_idle_unload } else { p.battery_idle_unload });
+        }
+        self.idle_timeout(Some(c))
     }
 
     fn arm_exit(self: &Arc<Self>, st: &mut State) {
@@ -999,7 +1082,7 @@ impl Gateway {
         let c = st.child.as_ref();
         let pm = self.engine.uses_pmode();
         json!({
-            "state": if st.inflight > 0 && st.state == "ready" { "busy" } else { st.state },
+            "state": if st.inflight > st.bg_inflight && st.state == "ready" { "busy" } else { st.state },
             "activity": st.activity,
             "components": c.map(|c| c.components().iter().map(|x| x.name()).collect::<Vec<_>>()).unwrap_or_default(),
             "chat_model": c.and_then(|c| c.chat_model()),
@@ -1030,7 +1113,7 @@ impl Gateway {
                 "load" => "#00c6ff", _ => "#ff5252",
             }.to_string())
         };
-        let s = if force_off { "off" } else if st.inflight > 0 && st.state == "ready" { "busy" } else { st.state };
+        let s = if force_off { "off" } else if st.inflight > st.bg_inflight && st.state == "ready" { "busy" } else { st.state };
         let c = if force_off { None } else { st.child.as_ref() };
         let act = if force_off { None } else { st.activity.as_deref() };
         let tagspan = |color: &str| format!("<span size='8pt' weight='800' color='{color}'>{}</span>  ", b.tag);
@@ -1043,6 +1126,7 @@ impl Gateway {
                 match x {
                     Comp::Asr => parts.push("STT".into()),
                     Comp::Embed => parts.push("EMB".into()),
+                    Comp::Ocr => parts.push("OCR".into()),
                     Comp::Chat => {}
                 }
             }
@@ -1072,7 +1156,7 @@ impl Gateway {
         if let Some(c) = c {
             let loaded: Vec<String> = c.procs.iter().flat_map(|p| p.components.iter().map(move |x| {
                 let n = match x { Comp::Chat => p.chat_model.clone().unwrap_or_default(), Comp::Asr => "whisper (speech to text)".into(),
-                                  Comp::Embed => "embeddings".into() };
+                                  Comp::Embed => "embeddings".into(), Comp::Ocr => "OCR lane".into() };
                 if p.note.is_empty() { n } else { format!("{n} on the {}", p.note) }
             })).collect();
             tip.push(format!("loaded: {}", loaded.join(", ")));
@@ -1209,12 +1293,17 @@ impl Gateway {
             return respond(w, code, &v).await;
         }
 
-        let need = Comp::route(path);
+        let mut need = Comp::route(path);
         let mut model = None;
         if need == Some(Comp::Chat) && !body.is_empty() {
             match serde_json::from_slice::<Value>(&body) {
                 Ok(mut req) => {
-                    let m = self.cfg.resolve_model(req.get("model").and_then(Value::as_str));
+                    let asked = req.get("model").and_then(Value::as_str);
+                    let ocr = &self.cfg.llamacpp.ocr_model;
+                    let m = if asked == Some("ocr") && !ocr.is_empty() { ocr.clone() } else { self.cfg.resolve_model(asked) };
+                    if !ocr.is_empty() && &m == ocr && self.engine.backend == Backend::LlamaCpp {
+                        need = Some(Comp::Ocr); // own server: never swaps out the chat model
+                    }
                     req["model"] = json!(m);
                     model = Some(m);
                     body = serde_json::to_vec(&req).unwrap();

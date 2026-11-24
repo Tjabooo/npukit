@@ -231,11 +231,18 @@ the OpenAI endpoint) works the same; notifications and the bar tooltip say `GPU`
 | Quality chat (`-m quality`) | same server, swapped in | Qwen3.6-35B-A3B UD-IQ3_XXS (13.2 GB, MoE, 3B active) |
 | Speech to text | `whisper-server` on `flm_port + 1` | Whisper large-v3-turbo (1.6 GB) |
 | Embeddings | `llama-server --embeddings` on `flm_port + 2` | EmbeddingGemma 300M (downloaded on first use) |
+| Background OCR lane | `llama-server` on `flm_port + 3` | PaddleOCR-VL 1.6 0.9B (1.8 GB) |
 
 Each component is its own process, so a GPU keeps them all loaded: switching the chat model restarts only that
 server and leaves Whisper warm. A model that isn't configured or whose file is missing is reported before anything
-is unloaded. Everything still unloads after `ac_idle_unload` seconds without a request, which gives the VRAM
+is unloaded. Each server unloads after `ac_idle_unload` seconds without a request of its own, which gives the VRAM
 back (worth keeping short on a gaming PC).
+
+**OCR lane.** Chat requests for model `ocr` (or the `[llamacpp] ocr_model` tag) go to a small OCR model in its own
+server, for tools that read the screen all day (e.g. a screen indexer): they never swap out the chat model, never
+show as busy in the bar (the bar lists `OCR` while it is loaded) and the lane unloads on its own timer (that entry's
+`idle_unload`, else `[power]`). Send the prompt `OCR:` with an image of up to about 1 megapixel (tiles of a 1440p
+screen, not the whole screen); a 1280×720 tile takes ~0.35 s on an RX 9070 XT. `ocr_model = ""` turns it off.
 
 **Headroom for other apps.** `vram_reserve = 0.2` keeps 20% of the card free: it becomes llama.cpp's
 `--fit-target`, so whatever doesn't fit above it stays in RAM (MoE expert weights first, which is why a
@@ -253,7 +260,7 @@ why. `OOMScoreAdjust=500` on npud.service makes them the first thing the kernel'
 
 ```sh
 sudo pacman -S llama-cpp whisper-cpp ggml-vulkan   # Arch; elsewhere build both with -DGGML_VULKAN=ON
-scripts/get-models.sh                              # Whisper, Qwen3.5-9B, Qwen3.6-35B-A3B (--no-quality skips it)
+scripts/get-models.sh                              # Whisper, Qwen3.5-9B, Qwen3.6-35B-A3B, PaddleOCR-VL (--no-quality/--no-ocr skip)
 mkdir -p ~/.config/npukit && printf '[server]\nbackend = "llamacpp"\n' >> ~/.config/npukit/config.toml
 NPUKIT_INDEX=0 ./install.sh                        # NPUKIT_INDEX=0: no background search indexing
 npu ocr --describe                                 # region → description on the clipboard

@@ -21,9 +21,9 @@ memory_guard_gb = 1.5
 server = "llama-server"      # llama.cpp server binary (chat, vision, embeddings)
 whisper = "whisper-server"   # whisper.cpp server binary (speech to text)
 label = "GPU"                # where it runs, shown in notifications and `npu status`
-# each component runs as its own server on port flm_port + 0/1/2 (chat/asr/embed); a GPU has room for
+# each component runs as its own server on port flm_port + 0/1/2/3 (chat/asr/embed/ocr); a GPU has room for
 # all of them, so switching the chat model leaves Whisper loaded
-max_components = 3
+max_components = 4
 # headroom for other apps (games): llama.cpp keeps vram_reserve of the card free (--fit-target) and puts
 # what doesn't fit in RAM, MoE experts first; a model whose RAM share would leave less than
 # ram_reserve_gb available is refused; Whisper runs on the CPU when the GPU is at the reserve
@@ -37,6 +37,11 @@ whisper_model = "~/.local/share/npukit-engines/models/ggml-large-v3-turbo.bin"
 whisper_args = ["-l", "auto"]
 embed_model = "embed-gemma:300m"   # a [llamacpp.models] entry
 embed_args = ["--embeddings", "-c", "2048", "-ub", "2048", "-b", "2048"]
+# background OCR lane (llamacpp only): chat requests for model "ocr" (or this tag) go to a small OCR model in
+# its own server, so a screen indexer never swaps out the chat model; it unloads on its own idle timer
+# ([llamacpp.models] idle_unload of this entry, else [power]) and never shows as busy in the bar. "" = off
+ocr_model = "paddleocr-vl:0.9b"
+ocr_args = ["-c", "4096", "-np", "1", "--no-webui", "--temp", "0"]
 download_timeout = 3600      # s a first start of an hf = "…" model may take (it downloads)
 # used instead of [models.aliases] when the config file sets none
 aliases = { fast = "qwen3.5:9b", quality = "qwen3.6:35b-a3b", vision = "qwen3.5:9b" }
@@ -51,6 +56,8 @@ aliases = { fast = "qwen3.5:9b", quality = "qwen3.6:35b-a3b", vision = "qwen3.5:
 "qwen3.5:4b" = { hf = "unsloth/Qwen3.5-4B-GGUF:Q4_K_M" }
 "gpt-oss:20b" = { hf = "ggml-org/gpt-oss-20b-GGUF" }
 "embed-gemma:300m" = { hf = "ggml-org/embeddinggemma-300M-GGUF" }
+# PaddleOCR-VL 1.6 (0.9B, 1.8 GB): prompt "OCR:", images up to ~1 MP (send tiles, not whole 1440p screens)
+"paddleocr-vl:0.9b" = { path = "~/.local/share/npukit-engines/models/PaddleOCR-VL-1.6-GGUF.gguf", mmproj = "~/.local/share/npukit-engines/models/PaddleOCR-VL-1.6-GGUF-mmproj.gguf" }
 
 [models]
 default = "fast"

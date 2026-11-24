@@ -4,6 +4,11 @@ All notable changes to this project are listed here ([Keep a Changelog](https://
 
 ## [Unreleased]
 
+- GPU backend: a background **OCR lane** (`[llamacpp] ocr_model`, default PaddleOCR-VL 1.6 0.9B on `flm_port + 3`).
+  Chat requests for model `ocr` run there, next to the chat model instead of swapping it out, and don't show as busy.
+- GPU backend: each model server now unloads after its own idle timeout, so one busy server no longer keeps
+  the others in VRAM. `max_components` default 3 → 4. `scripts/get-models.sh` fetches PaddleOCR-VL (`--no-ocr` skips).
+
 ## [0.2.0] - 2026-11-10
 
 Rewritten in Rust: one `npu` binary (gateway, CLI, overlay callbacks), same commands, config, files and API.
