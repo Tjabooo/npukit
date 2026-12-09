@@ -4,6 +4,12 @@ All notable changes to this project are listed here ([Keep a Changelog](https://
 
 ## [Unreleased]
 
+- Security: the gateway refuses requests that carry a web `Origin` other than this machine's (403). Before, any
+  web page open in a browser could POST to `127.0.0.1:13306` and make it load a model and generate (a "no-cors"
+  POST needs no preflight). Pages served from localhost still work; `[server] allow_origins` lists other
+  origins (`["*"]` = any). Programs that are not browsers are unaffected.
+- `install.sh` as an update keeps units you switched off: a disabled `npud.socket` or `npu-index.timer` is no
+  longer re-enabled (`NPUKIT_INDEX=1` turns the timer back on).
 - GPU backend: a background **OCR lane** (`[llamacpp] ocr_model`, default PaddleOCR-VL 1.6 0.9B on `flm_port + 3`).
   Chat requests for model `ocr` run there, next to the chat model instead of swapping it out, and don't show as busy.
 - GPU backend: each model server now unloads after its own idle timeout, so one busy server no longer keeps

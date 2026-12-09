@@ -1272,6 +1272,14 @@ impl Gateway {
             body.resize(n, 0);
             r.read_exact(&mut body).await?;
         }
+        // A web page must not be able to drive the gateway: browsers send Origin with every cross-site POST
+        // (also "no-cors" ones, which need no preflight), local programs send none. (Answered after the body is read: closing on unread data would reset the connection.)
+        let origin = h("origin");
+        if !origin.is_empty() && !origin_allowed(&origin, &self.cfg.server.allow_origins) {
+            log(format!("refused a request from web origin {origin:?} (see [server] allow_origins)"));
+            return respond(w, 403, &json!({"error": {"message": format!("origin {origin} is not allowed ([server] allow_origins)"),
+                                                     "type": "npukit_error"}})).await;
+        }
         let path = target.split('?').next().unwrap_or("/").trim_end_matches('/');
         let path = if path.is_empty() { "/" } else { path };
 
@@ -1549,10 +1557,24 @@ async fn probe(port: u16, path: &str) -> bool {
         && line.contains(" 200")
 }
 
+/// Pages served from this machine may call the gateway; any other web origin only when listed in
+/// [server] allow_origins ("*" = any). "null" (sandboxed frames, file://) counts as foreign.
+fn origin_allowed(origin: &str, allow: &[String]) -> bool {
+    if allow.iter().any(|a| a == "*" || a.trim_end_matches('/').eq_ignore_ascii_case(origin)) {
+        return true;
+    }
+    let Some((_, rest)) = origin.split_once("://") else { return false };
+    let host = match rest.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => rest.split(':').next().unwrap_or(""),
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
 async fn respond(w: &mut tokio::net::tcp::OwnedWriteHalf, code: u16, obj: &Value) -> std::io::Result<()> {
     let body = obj.to_string();
     let reason = match code {
-        200 => "OK", 400 => "Bad Request", 404 => "Not Found", 409 => "Conflict",
+        200 => "OK", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict",
         502 => "Bad Gateway", 503 => "Service Unavailable", _ => "OK",
     };
     let msg = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -1745,6 +1767,20 @@ signal = 0
         let mk = |m: &str| ChildSet::new(vec![Arc::new(Proc::new(Kind::Llama, vec![Comp::Chat], Some(m.into()), 1, vec!["x".into()], "/health"))], None);
         assert_eq!(gw.idle_timeout(Some(&mk("small"))), 1800.0); // translation model stays warm
         assert_eq!(gw.idle_timeout(Some(&mk("big"))), base); // others unload as usual
+    }
+
+    #[test]
+    fn web_origins() {
+        for o in ["http://localhost", "http://localhost:5173", "https://127.0.0.1:8443", "http://[::1]:80", "HTTP://LOCALHOST"] {
+            assert!(origin_allowed(o, &[]), "{o}");
+        }
+        for o in ["https://evil.example", "null", "http://localhost.evil.example", "http://127.0.0.1.evil.example",
+                  "https://evil.example:13306", "localhost"] {
+            assert!(!origin_allowed(o, &[]), "{o}");
+        }
+        assert!(origin_allowed("https://app.example", &["https://app.example/".into()]));
+        assert!(!origin_allowed("https://other.example", &["https://app.example".into()]));
+        assert!(origin_allowed("null", &["*".into()]));
     }
 
     #[test]

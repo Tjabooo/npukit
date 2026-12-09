@@ -60,6 +60,7 @@ pub struct Server {
     pub start_timeout: f64,
     pub backend: String,
     pub memory_guard_gb: f64,
+    pub allow_origins: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

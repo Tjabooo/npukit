@@ -47,9 +47,15 @@ impl Gw {
     }
 
     fn http(&self, method: &str, path: &str, ctype: &str, body: &[u8]) -> Option<(u16, Value)> {
+        self.http_from("", method, path, ctype, body)
+    }
+
+    /// The same request as a browser would send it from a page of `origin` ("" = not a browser).
+    fn http_from(&self, origin: &str, method: &str, path: &str, ctype: &str, body: &[u8]) -> Option<(u16, Value)> {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
         s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
-        let head = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n", body.len());
+        let origin = if origin.is_empty() { String::new() } else { format!("Origin: {origin}\r\n") };
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: x\r\n{origin}Connection: close\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n", body.len());
         s.write_all(head.as_bytes()).ok()?;
         s.write_all(body).ok()?;
         let mut out = vec![];
@@ -292,6 +298,16 @@ file = "{d}/bar.json"
 signal = 0
 "#, d = d.display(), f = f.display(), fp = free_port())
     });
+
+    // 0: a web page cannot make the gateway load a model (a "no-cors" POST needs no preflight); a local page can
+    let body = br#"{"model": "fast", "messages": [{"role": "user", "content": "hi"}]}"#;
+    for origin in ["https://evil.example", "null", "http://localhost.evil.example"] {
+        let (code, v) = gw.http_from(origin, "POST", "/v1/chat/completions", "text/plain", body).unwrap();
+        assert_eq!(code, 403, "{origin}: {v}");
+        assert_eq!(gw.http_from(origin, "POST", "/npu/unload", "text/plain", b"").unwrap().0, 403);
+    }
+    assert!(gw.components().is_empty());
+    assert_eq!(gw.http_from("http://localhost:3000", "GET", "/npu/status", "text/plain", b"").unwrap().0, 200);
 
     // 1: chat with the vision projector, llama.cpp timings
     let text = gw.reply("fast");

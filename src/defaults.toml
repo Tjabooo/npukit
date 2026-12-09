@@ -16,6 +16,9 @@ backend = "flm"
 # can never take the desktop or a game down with it; 0 = off. (npud.service also gives them
 # OOMScoreAdjust=500: if the kernel has to kill something, they go first.)
 memory_guard_gb = 1.5
+# web pages (other than ones served from this machine) that may call the gateway from a browser: a list of
+# origins like "https://app.example", or ["*"] for any. Programs that are not browsers are never affected.
+allow_origins = []
 
 [llamacpp]
 server = "llama-server"      # llama.cpp server binary (chat, vision, embeddings)
