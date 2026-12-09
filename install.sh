@@ -6,12 +6,19 @@
 #
 # NPUKIT_BINARY=/path/to/npu ./install.sh   install a binary built elsewhere (same CPU architecture)
 # NPUKIT_INDEX=0 ./install.sh               don't enable the 30-minute search index timer (e.g. a gaming PC)
+# An update keeps what you switched off: npud.socket or npu-index.timer that is installed but disabled stays
+# disabled (NPUKIT_INDEX=1 turns the timer back on).
 set -euo pipefail
 src=$(cd "$(dirname "$0")" && pwd)
 dest=${NPUKIT_HOME:-$HOME/.local/share/npukit}
 units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 conf=${XDG_CONFIG_HOME:-$HOME/.config}/npukit
-index=${NPUKIT_INDEX:-1}
+index=${NPUKIT_INDEX:-}
+# installed before and disabled (or masked) now = switched off on purpose
+was_off() { [ -f "$units/$1" ] && ! systemctl --user is-enabled --quiet "$1" 2>/dev/null; }
+socket_off=0; timer_off=0
+if was_off npud.socket; then socket_off=1; fi
+if was_off npu-index.timer; then timer_off=1; fi
 
 backend=flm
 if [ -f "$conf/config.toml" ] && grep -Eq '^[[:space:]]*backend[[:space:]]*=[[:space:]]*"llama' "$conf/config.toml"; then
@@ -48,9 +55,15 @@ cp "$src"/systemd/*.service "$src"/systemd/*.socket "$src"/systemd/*.timer "$uni
 [ -f "$conf/config.toml" ] || cp "$src/config.example.toml" "$conf/config.toml"
 
 systemctl --user daemon-reload
-systemctl --user enable --now npud.socket
+if [ "$socket_off" = 1 ]; then
+    echo "npud.socket is disabled: left off (turn on: systemctl --user enable --now npud.socket)"
+else
+    systemctl --user enable --now npud.socket
+fi
 if [ "$index" = 0 ]; then
     systemctl --user disable --now npu-index.timer 2>/dev/null || true
+elif [ -z "$index" ] && [ "$timer_off" = 1 ]; then
+    echo "npu-index.timer is disabled: left off (turn on: NPUKIT_INDEX=1 ./install.sh)"
 else
     systemctl --user enable --now npu-index.timer
 fi

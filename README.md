@@ -73,7 +73,7 @@ npu ask "hello"         # first request starts the gateway and loads the model
 ```
 
 `install.sh` enables `npud.socket` (the gateway starts on the first request) and `npu-index.timer`
-(index refresh every 30 minutes). Re-run it after `git pull`. To install a binary built on another machine
+(index refresh every 30 minutes). Re-run it after `git pull`: a unit you disabled since stays disabled. To install a binary built on another machine
 (same CPU architecture), pass it in: `NPUKIT_BINARY=/path/to/npu ./install.sh`. Coming from the Python
 version (0.1): the same install replaces it, removes its venv and keeps the config and the search index.
 
